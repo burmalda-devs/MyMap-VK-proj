@@ -1,0 +1,853 @@
+openapi: 3.0.3
+info:
+  title: Моя карта — API личной карты
+  version: 0.2.0
+  description: Контракт текущего этапа. Идентификаторы и версии непрозрачны для клиента. Владельца определяет сервер.
+    Явное подтверждение загрузки, правила для фото без даты и значения по умолчанию — предложения для первой версии.
+servers:
+- url: /api/v1
+security:
+- sessionCookie: []
+tags:
+- name: Вход
+- name: Фотографии
+- name: Карта
+paths:
+  /auth/register:
+    post:
+      tags:
+      - Вход
+      operationId: registerUser
+      summary: Зарегистрироваться
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Credentials'
+      responses:
+        '201':
+          description: Учётная запись создана. Для начала сессии пользователь отдельно выполняет вход.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/LoginTaken'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /auth/login:
+    post:
+      tags:
+      - Вход
+      operationId: loginUser
+      summary: Войти
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Credentials'
+      responses:
+        '200':
+          description: Сессия начата. Браузер сохраняет подписанный JWT из заголовка Set-Cookie.
+          headers:
+            Set-Cookie:
+              required: true
+              description: >-
+                Cookie session действует для /api/ на хосте приложения. Атрибуты HttpOnly и SameSite=Lax
+                обязательны. Для HTTPS выставляется Secure. При локальном HTTP флаг Secure опускается.
+                Max-Age задаётся в секундах с учётом оставшегося срока JWT.
+              schema:
+                type: string
+              example: 'session=<JWT>; Path=/api/; HttpOnly; SameSite=Lax; Max-Age=60; Secure'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+              example:
+                userId: u42
+                expiresAt: '2026-12-07T10:01:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /auth/me:
+    get:
+      tags:
+      - Вход
+      operationId: getCurrentSession
+      summary: Получить сведения о текущей сессии
+      description: >-
+        Используется при открытии приложения и после обновления страницы.
+        Браузер отправляет cookie session. Сервер проверяет подпись и срок JWT.
+        Вызов читает текущую сессию без продления срока. Каждый защищённый маршрут
+        также самостоятельно проверяет сессию при обработке своего запроса.
+      responses:
+        '200':
+          description: Сессия действительна.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+              example:
+                userId: u42
+                expiresAt: '2026-12-07T10:01:00Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /photos/uploads:
+    post:
+      tags:
+      - Фотографии
+      operationId: prepareUploads
+      summary: Подготовить прямую загрузку пачки в S3
+      description: Клиент отправляет метаданные и затем выполняет PUT по полученным ссылкам. clientFileId различны
+        внутри пачки. Повтор с тем же clientFileId и данными возвращает тот же photoId и новую ссылку для pending
+        либо результат ready. Повтор с изменёнными данными получает ошибку по элементу. Для непригодного GPS возвращаются
+        пустые координаты и geoStatus=invalid.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - files
+              properties:
+                files:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/PhotoInput'
+                  minItems: 1
+              additionalProperties: false
+      responses:
+        '200':
+          description: Результаты по каждому файлу, включая частичный успех.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadPreparation'
+              example:
+                files:
+                - clientFileId: file-1
+                  photoId: p71
+                  status: pending
+                  metadata:
+                    takenAt: '2026-07-01T15:00:00Z'
+                    latitude: 55.79
+                    longitude: 49.12
+                    geoStatus: valid
+                  upload:
+                    url: https://storage.example/upload/p71?signature=example
+                    expiresAt: '2026-07-01T15:10:00Z'
+                    requiredHeaders:
+                      Content-Type: image/jpeg
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /photos/uploads/complete:
+    post:
+      tags:
+      - Фотографии
+      operationId: completeUploads
+      summary: Подтвердить загрузку файлов
+      description: Проверяется владение всеми ID. Затем для каждого файла сервер проверяет объект и готовит миниатюру.
+        Отсутствующий объект остаётся pending и допускает повтор; повреждённый объект получает rejected. Повтор
+        для ready идемпотентен. Новые готовые фотографии с валидными координатами инициируют обновление карты владельца.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - photoIds
+              properties:
+                photoIds:
+                  type: array
+                  items:
+                    type: string
+                    minLength: 1
+                  minItems: 1
+                  uniqueItems: true
+              additionalProperties: false
+      responses:
+        '200':
+          description: Результат по каждому файлу.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompleteResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /map/markers:
+    get:
+      tags:
+      - Карта
+      operationId: getGroupedPoints
+      summary: Получить метки видимой области
+      parameters:
+      - in: query
+        name: bbox
+        required: true
+        schema:
+          type: array
+          items:
+            type: number
+          minItems: 4
+          maxItems: 4
+        description: 'Четыре числа через запятую: west,south,east,north. Долгота от −180 до 180, широта от −90 до
+          90, south ≤ north. При west > east область пересекает меридиан 180°.'
+        style: form
+        explode: false
+        example:
+        - 48.9
+        - 55.6
+        - 49.4
+        - 56
+      - in: query
+        name: zoom
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 12
+        description: Текущий целочисленный уровень карты.
+      responses:
+        '200':
+          description: Версия готового индекса и метки пользователя. При отсутствии точек markers пуст.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Markers'
+              example:
+                indexVersion: rev-7
+                markers:
+                - kind: cluster
+                  latitude: 55.79
+                  longitude: 49.12
+                  clusterId: c8
+                  photoCount: 120
+                - kind: photo
+                  latitude: 55.9
+                  longitude: 49.21
+                  photoId: p85
+        '202':
+          description: Индекс готовится. Повторить запрос после указанного интервала.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Preparing'
+              example:
+                status: preparing
+          headers:
+            Retry-After:
+              required: true
+              description: Интервал до повтора в секундах.
+              schema:
+                type: integer
+                minimum: 1
+              example: 2
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /map/clusters/{clusterId}/photos:
+    get:
+      tags:
+      - Карта
+      operationId: getInnerPoints
+      summary: Открыть страницу фотографий кластера
+      description: Владелец определяется по токену. Сортировка всего кластера по takenAt от новых к старым, фото
+        без даты в конце, при равенстве по photoId по возрастанию. Порядок фиксирован в одной версии. offset за
+        концом списка даёт пустую страницу с hasMore=false.
+      parameters:
+      - in: path
+        name: clusterId
+        required: true
+        schema:
+          type: string
+          minLength: 1
+        description: Идентификатор группы из ответа карты.
+      - in: query
+        name: indexVersion
+        required: true
+        schema:
+          type: string
+          minLength: 1
+        description: Версия, с которой нарисована метка.
+      - in: query
+        name: limit
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 50
+        description: Максимальное число ID на странице.
+      - in: query
+        name: offset
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+        description: Сколько ID пропустить в отсортированном кластере.
+      responses:
+        '200':
+          description: Страница идентификаторов в порядке показа.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+              example:
+                photoIds:
+                - p71
+                - p37
+                hasMore: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Stale'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /photos/links:
+    post:
+      tags:
+      - Фотографии
+      operationId: getPhotoLinks
+      summary: Получить ссылки на миниатюры или оригиналы
+      description: Ссылки доступны только для готовых фото владельца. Если хотя бы один ID недоступен, сервер возвращает
+        404 для запроса целиком. Ссылка имеет срок действия. Порядок вывода галереи задаёт список photoIds из страницы
+        кластера.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - photoIds
+              - variant
+              properties:
+                photoIds:
+                  type: array
+                  items:
+                    type: string
+                    minLength: 1
+                  minItems: 1
+                  uniqueItems: true
+                variant:
+                  type: string
+                  enum:
+                  - thumbnail
+                  - original
+              additionalProperties: false
+            example:
+              photoIds:
+              - p71
+              - p37
+              variant: thumbnail
+      responses:
+        '200':
+          description: Временные ссылки по запрошенным ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhotoLinks'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: session
+      description: >-
+        Значение cookie — подписанный JWT. Сервер устанавливает cookie при входе.
+        Браузер автоматически прикладывает её к запросам в области действия cookie.
+  headers:
+    NoStore:
+      description: Сведения о текущей сессии должны запрашиваться заново.
+      required: true
+      schema:
+        type: string
+        enum: [no-store]
+  schemas:
+    Credentials:
+      type: object
+      required:
+      - login
+      - password
+      properties:
+        login:
+          type: string
+          minLength: 1
+        password:
+          type: string
+          minLength: 1
+          format: password
+          writeOnly: true
+      additionalProperties: false
+    User:
+      type: object
+      required:
+      - userId
+      properties:
+        userId:
+          type: string
+          minLength: 1
+      additionalProperties: false
+    Session:
+      type: object
+      required:
+      - userId
+      - expiresAt
+      properties:
+        userId:
+          type: string
+          minLength: 1
+        expiresAt:
+          type: string
+          format: date-time
+          pattern: 'Z$'
+          description: Срок действия текущего JWT (exp) в UTC, в формате RFC 3339.
+      additionalProperties: false
+    PhotoInput:
+      type: object
+      required:
+      - clientFileId
+      - fileName
+      - contentType
+      - sizeBytes
+      properties:
+        clientFileId:
+          type: string
+          minLength: 1
+          description: Идентификатор попытки, уникальный у владельца и повторяемый при повторной подготовке того
+            же файла.
+        fileName:
+          type: string
+          minLength: 1
+        contentType:
+          type: string
+          minLength: 1
+        sizeBytes:
+          type: integer
+          minimum: 1
+        takenAt:
+          type: string
+          format: date-time
+          nullable: true
+        latitude:
+          type: number
+          nullable: true
+        longitude:
+          type: number
+          nullable: true
+      additionalProperties: false
+    Metadata:
+      type: object
+      required:
+      - takenAt
+      - latitude
+      - longitude
+      - geoStatus
+      properties:
+        takenAt:
+          type: string
+          format: date-time
+          nullable: true
+        latitude:
+          type: number
+          minimum: -90
+          maximum: 90
+          nullable: true
+        longitude:
+          type: number
+          minimum: -180
+          maximum: 180
+          nullable: true
+        geoStatus:
+          type: string
+          enum:
+          - valid
+          - missing
+          - invalid
+      additionalProperties: false
+    Issue:
+      type: object
+      required:
+      - code
+      - message
+      properties:
+        code:
+          type: string
+          minLength: 1
+        message:
+          type: string
+          minLength: 1
+      additionalProperties: false
+    UploadTarget:
+      type: object
+      required:
+      - url
+      - expiresAt
+      - requiredHeaders
+      properties:
+        url:
+          type: string
+          format: uri
+        expiresAt:
+          type: string
+          format: date-time
+        requiredHeaders:
+          type: object
+          additionalProperties:
+            type: string
+          description: Заголовки, которые клиент передаёт при PUT по ссылке.
+      additionalProperties: false
+    AcceptedFile:
+      type: object
+      required:
+      - clientFileId
+      - photoId
+      - status
+      - metadata
+      - upload
+      properties:
+        clientFileId:
+          type: string
+          minLength: 1
+        photoId:
+          type: string
+          minLength: 1
+        status:
+          type: string
+          enum:
+          - pending
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        upload:
+          $ref: '#/components/schemas/UploadTarget'
+      additionalProperties: false
+    ExistingFile:
+      type: object
+      required:
+      - clientFileId
+      - photoId
+      - status
+      - metadata
+      properties:
+        clientFileId:
+          type: string
+          minLength: 1
+        photoId:
+          type: string
+          minLength: 1
+        status:
+          type: string
+          enum:
+          - ready
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+      additionalProperties: false
+    RejectedFile:
+      type: object
+      required:
+      - clientFileId
+      - status
+      - error
+      properties:
+        clientFileId:
+          type: string
+          minLength: 1
+        status:
+          type: string
+          enum:
+          - rejected
+        error:
+          $ref: '#/components/schemas/Issue'
+      additionalProperties: false
+    UploadPreparation:
+      type: object
+      required:
+      - files
+      properties:
+        files:
+          type: array
+          items:
+            oneOf:
+            - $ref: '#/components/schemas/AcceptedFile'
+            - $ref: '#/components/schemas/ExistingFile'
+            - $ref: '#/components/schemas/RejectedFile'
+          minItems: 1
+      additionalProperties: false
+    CompleteResult:
+      type: object
+      required:
+      - files
+      properties:
+        files:
+          type: array
+          items:
+            oneOf:
+            - type: object
+              required:
+              - photoId
+              - status
+              properties:
+                photoId:
+                  type: string
+                  minLength: 1
+                status:
+                  type: string
+                  enum:
+                  - ready
+              additionalProperties: false
+            - type: object
+              required:
+              - photoId
+              - status
+              - error
+              properties:
+                photoId:
+                  type: string
+                  minLength: 1
+                status:
+                  type: string
+                  enum:
+                  - pending
+                  - rejected
+                error:
+                  $ref: '#/components/schemas/Issue'
+              additionalProperties: false
+          minItems: 1
+      additionalProperties: false
+    PhotoMarker:
+      type: object
+      required:
+      - kind
+      - latitude
+      - longitude
+      - photoId
+      properties:
+        kind:
+          type: string
+          enum:
+          - photo
+        latitude:
+          type: number
+          minimum: -90
+          maximum: 90
+        longitude:
+          type: number
+          minimum: -180
+          maximum: 180
+        photoId:
+          type: string
+          minLength: 1
+      additionalProperties: false
+    ClusterMarker:
+      type: object
+      required:
+      - kind
+      - latitude
+      - longitude
+      - clusterId
+      - photoCount
+      properties:
+        kind:
+          type: string
+          enum:
+          - cluster
+        latitude:
+          type: number
+          minimum: -90
+          maximum: 90
+        longitude:
+          type: number
+          minimum: -180
+          maximum: 180
+        clusterId:
+          type: string
+          minLength: 1
+        photoCount:
+          type: integer
+          minimum: 2
+      additionalProperties: false
+    Markers:
+      type: object
+      required:
+      - indexVersion
+      - markers
+      properties:
+        indexVersion:
+          type: string
+          minLength: 1
+        markers:
+          type: array
+          items:
+            oneOf:
+            - $ref: '#/components/schemas/ClusterMarker'
+            - $ref: '#/components/schemas/PhotoMarker'
+            discriminator:
+              propertyName: kind
+              mapping:
+                cluster: '#/components/schemas/ClusterMarker'
+                photo: '#/components/schemas/PhotoMarker'
+          minItems: 0
+      additionalProperties: false
+    Preparing:
+      type: object
+      required:
+      - status
+      properties:
+        status:
+          type: string
+          enum:
+          - preparing
+      additionalProperties: false
+    Page:
+      type: object
+      required:
+      - photoIds
+      - hasMore
+      properties:
+        photoIds:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          minItems: 0
+          uniqueItems: true
+        hasMore:
+          type: boolean
+      additionalProperties: false
+    PhotoLinks:
+      type: object
+      required:
+      - links
+      properties:
+        links:
+          type: array
+          items:
+            type: object
+            required:
+            - photoId
+            - url
+            - expiresAt
+            properties:
+              photoId:
+                type: string
+                minLength: 1
+              url:
+                type: string
+                format: uri
+              expiresAt:
+                type: string
+                format: date-time
+            additionalProperties: false
+          minItems: 1
+      additionalProperties: false
+  responses:
+    BadRequest:
+      description: Параметры запроса некорректны.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Issue'
+          example:
+            code: INVALID_REQUEST
+            message: Параметры запроса некорректны.
+    InvalidCredentials:
+      description: Неверный логин или пароль. Для обоих случаев ответ одинаков.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Issue'
+          example:
+            code: UNAUTHORIZED
+            message: Неверный логин или пароль.
+    Unauthorized:
+      description: Cookie session отсутствует, подпись JWT недействительна или срок истёк.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Issue'
+          example:
+            code: UNAUTHORIZED
+            message: Требуется действительная авторизация.
+    NotFound:
+      description: Запрошенный ресурс недоступен.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Issue'
+          example:
+            code: NOT_FOUND
+            message: Запрошенный ресурс недоступен.
+    Stale:
+      description: Карта обновилась. Запросите метки и выберите группу заново.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Issue'
+          example:
+            code: INDEX_VERSION_STALE
+            message: Карта обновилась. Запросите метки и выберите группу заново.
+    LoginTaken:
+      description: Логин уже занят.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Issue'
+          example:
+            code: LOGIN_TAKEN
+            message: Логин уже занят.
+    Unavailable:
+      description: Сервис временно недоступен. Повторите запрос.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Issue'
+          example:
+            code: UNAVAILABLE
+            message: Сервис временно недоступен. Повторите запрос.
